@@ -1,45 +1,65 @@
+"""Score Swedish texts for grammatical correctness (0 = poor, 1 = good).
+
+Usage:
+    python predict.py --input test.jsonl --output scores.jsonl
+    python predict.py --input test.jsonl --output scores.jsonl --model path/or/hf-id
+"""
+
 import argparse
 import json
-import numpy as np
+
 import torch
-import joblib
-from torch.utils.data import DataLoader
-from transformers import AutoTokenizer, AutoModel
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-MODEL = "AI-Sweden-Models/ModernBERT-large"
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
-
-def load_encoder():
-    tok = AutoTokenizer.from_pretrained(MODEL)
-    model = AutoModel.from_pretrained(MODEL).to(device).eval()
-    return tok, model
+DEFAULT_MODEL = "models/finetuned"  # later: your Hugging Face model ID
+BATCH_SIZE = 64
+MAX_LENGTH = 128
 
 
-@torch.no_grad()
-def embed(texts, tok, model, batch_size=16):
-    collate = lambda b: tok(b, padding=True, truncation=True, max_length=128, return_tensors="pt")
-    out = []
-    for enc in DataLoader(texts, batch_size=batch_size, collate_fn=collate):
-        ids, mask = enc["input_ids"].to(device), enc["attention_mask"].to(device)
-        h = model(input_ids=ids, attention_mask=mask).last_hidden_state.float()
-        m = mask.unsqueeze(-1).float()
-        out.append(((h * m).sum(1) / m.sum(1)).cpu())  # mean over real tokens only
-    return torch.cat(out).numpy()
+@torch.inference_mode()
+def score_texts(texts, tokenizer, model, device):
+    # Sort texts by length so each batch holds texts of similar length.
+    # This means less padding, which makes scoring faster.
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    scores = [0.0] * len(texts)
+
+    for start in range(0, len(order), BATCH_SIZE):
+        idx = order[start:start + BATCH_SIZE]
+        enc = tokenizer([texts[i] for i in idx], padding=True, truncation=True,
+                        max_length=MAX_LENGTH, return_tensors="pt").to(device)
+        logits = model(**enc).logits.float().squeeze(-1)
+        if getattr(model.config, "score_head", "linear") == "sigmoid":
+            out = torch.sigmoid(logits)   # always between 0 and 1
+        else:
+            out = logits.clamp(0, 1)      # linear head: clip to 0..1
+        for i, s in zip(idx, out.tolist()):
+            scores[i] = s
+    return scores
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Score Swedish texts for grammatical correctness (0 = poor, 1 = good).")
-    parser.add_argument("--input", required=True, help="JSONL with one {'id', 'text'} per line")
-    parser.add_argument("--output", required=True, help="JSONL to write one {'id', 'score'} per line")
-    parser.add_argument("--model", default="svr.joblib", help="regressor saved by train.py")
-    args = parser.parse_args()
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--input", required=True, help="JSONL with one {'id', 'text'} per line")
+    p.add_argument("--output", required=True, help="JSONL to write one {'id', 'score'} per line")
+    p.add_argument("--model", default=DEFAULT_MODEL)
+    args = p.parse_args()
 
-    rows = [json.loads(line) for line in open(args.input, encoding="utf-8")]
-    tok, model = load_encoder()
-    regressor = joblib.load(args.model)
-    scores = np.clip(regressor.predict(embed([r["text"] for r in rows], tok, model)), 0, 1)  # SVR can overshoot
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    model = AutoModelForSequenceClassification.from_pretrained(args.model)
+    model = model.to(device=device, dtype=dtype).eval()
+
+    with open(args.input, encoding="utf-8") as f:
+        rows = [json.loads(line) for line in f]
+    scores = score_texts([r["text"] for r in rows], tokenizer, model, device)
 
     with open(args.output, "w", encoding="utf-8") as f:
         for r, s in zip(rows, scores):
             f.write(json.dumps({"id": r["id"], "score": float(s)}) + "\n")
+
+
+if __name__ == "__main__":
+    main()

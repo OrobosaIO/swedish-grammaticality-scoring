@@ -1,2 +1,4 @@
 scores.jsonl
 svr.joblib
+data/raw/
+data/built/
