@@ -5,7 +5,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 from transformers import set_seed
-from predict import load_encoder, embed
+from baseline.predict import load_encoder, embed
 
 SEED = 0
 set_seed(SEED)  # seeds python, numpy and torch

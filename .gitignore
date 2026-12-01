@@ -1,4 +1,10 @@
-scores.jsonl
 svr.joblib
 data/raw/
 data/built/
+data/generated/
+models/
+.venv/
+scores.jsonl
+__pycache__/
+*.pyc
+Scripts/write_requirements.py

@@ -1,4 +1,3 @@
-
 """Fine-tune a Swedish encoder to score grammatical correctness (0 to 1).
 
 How it works, in short:
@@ -15,6 +14,7 @@ Usage (from the repo root):
     python scripts/finetune.py --model AI-Sweden-Models/ModernBERT-large --batch-size 16
     python scripts/finetune.py --exclude-classes P        # train without punctuation errors
     python scripts/finetune.py --head linear              # comparison: linear head + MSE
+    python scripts/finetune.py --pooling max --out-dir models/max
 
 Two head designs (--head):
   sigmoid (default): the model outputs one raw number (a "logit"). Training
@@ -28,12 +28,14 @@ Two head designs (--head):
 import argparse
 import json
 import os
+import sys
 
 import numpy as np
 import pandas as pd
 import torch
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
+from transformers.modeling_outputs import SequenceClassifierOutput
 from transformers import (
     AutoModelForSequenceClassification,
     AutoTokenizer,
@@ -42,6 +44,10 @@ from transformers import (
     TrainingArguments,
     set_seed,
 )
+
+# scoring.py lives in the repo root, one folder up from scripts/
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from scoring import HEADS, POOLINGS, forward_logits  # noqa: E402
 
 
 def parse_args():
@@ -62,8 +68,10 @@ def parse_args():
                    help="error classes to drop from training, e.g. P")
     p.add_argument("--max-train-rows", type=int, default=None,
                    help="use only this many training rows (for quick tests)")
-    p.add_argument("--head", choices=["sigmoid", "linear"], default="sigmoid",
+    p.add_argument("--head", choices=HEADS, default="sigmoid",
                    help="sigmoid + BCE (default) or linear + MSE")
+    p.add_argument("--pooling", choices=POOLINGS, default="cls",
+                   help="how token vectors become one vector (see scoring.py)")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -105,14 +113,16 @@ class ScoreTrainer(Trainer):
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         targets = inputs.pop("labels").float()
-        outputs = model(**inputs)
-        logits = outputs.logits.squeeze(-1).float()
+        logits_2d = forward_logits(model, inputs)  # applies the chosen pooling
+        logits = logits_2d.squeeze(-1).float()
         if self.head == "sigmoid":
             # BCE with logits = sigmoid + binary cross-entropy in one stable step.
             # Soft targets: a target of 0.4 pushes sigmoid(logit) towards 0.4.
             loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets)
         else:
             loss = torch.nn.functional.mse_loss(logits, targets)
+        # During evaluation the Trainer reads the predictions from "outputs"
+        outputs = SequenceClassifierOutput(loss=loss, logits=logits_2d)
         return (loss, outputs) if return_outputs else loss
 
 
@@ -148,6 +158,7 @@ def main():
     # Store the head design in config.json so predict.py knows whether to
     # apply a sigmoid or to clip.
     model.config.score_head = args.head
+    model.config.score_pooling = args.pooling
 
     train_ds = TextDataset(train_df["text"], train_df["score"], tokenizer, args.max_length)
     val_ds = TextDataset(val_df["text"], val_df["score"], tokenizer, args.max_length)
@@ -196,10 +207,11 @@ def main():
     tokenizer.save_pretrained(args.out_dir)
 
     # Save the settings next to the model so every run can be reproduced
+    run_info = {**vars(args), "train_rows": len(train_df)}
     with open(os.path.join(args.out_dir, "train_args.json"), "w") as f:
-        json.dump(vars(args), f, indent=2)
+        json.dump(run_info, f, indent=2)
     print(f"\nModel saved to {args.out_dir}")
-    print("Next: python evaluate.py   (scores AI Sweden's starter test set)")
+    print(f"Next: python scripts/evaluate_and_log.py --model {args.out_dir} --name <run name>")
 
 
 if __name__ == "__main__":

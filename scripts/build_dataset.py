@@ -9,7 +9,7 @@ plus a few extra columns that help us filter and analyse later:
      "label": "poor",         # "good" or "poor"
      "n_errors": 1,
      "error_class": "M",      # DaLAJ class (M, S, O, L, P) or ScaLA type
-     "source": "dalaj-ged"}   # "dalaj-ged" or "scala-sv"
+     "source": "dalaj-ged"}   # "dalaj-ged", "scala-sv" or "generated"
 
 Output: data/built/train.jsonl, validation.jsonl, test.jsonl
 
@@ -17,6 +17,8 @@ Usage (from the repo root):
     python scripts/build_dataset.py --dalaj-dir path/to/dalaj-ged-superlim
     # optional: read ScaLA from local parquet files instead of Hugging Face
     python scripts/build_dataset.py --dalaj-dir ... --scala-dir path/to/parquet_folder
+    # add rows from generate_errors.py to the TRAIN split only
+    python scripts/build_dataset.py --dalaj-dir ... --generated data/generated/generated.jsonl
 """
 
 import argparse
@@ -161,12 +163,21 @@ def main() -> None:
                         help="folder with the dalaj-ged-superlim_*.jsonl files")
     parser.add_argument("--scala-dir", default=None,
                         help="folder with ScaLA-sv parquet files (default: download)")
+    parser.add_argument("--generated", default=None,
+                        help="generated.jsonl from generate_errors.py (added to train only)")
     parser.add_argument("--out-dir", default="data/built")
     args = parser.parse_args()
 
     dalaj = load_dalaj(args.dalaj_dir)
     scala = load_scala(args.scala_dir)
-    df = pd.concat([dalaj, scala], ignore_index=True)
+    parts = [dalaj, scala]
+    if args.generated:
+        gen = pd.read_json(args.generated, lines=True)
+        gen = gen.drop(columns=["original"], errors="ignore")
+        gen["split"] = "train"  # generated rows never go to validation or test
+        parts.append(gen)
+        print(f"Adding {len(gen)} generated rows to train")
+    df = pd.concat(parts, ignore_index=True)
 
     before = len(df)
     df = remove_duplicates(df)

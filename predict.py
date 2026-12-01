@@ -3,17 +3,33 @@
 Usage:
     python predict.py --input test.jsonl --output scores.jsonl
     python predict.py --input test.jsonl --output scores.jsonl --model path/or/hf-id
+
+Which model is used (first match wins):
+    1. --model
+    2. the SCORER_MODEL environment variable (used by scripts/evaluate_and_log.py)
+    3. DEFAULT_MODEL below
 """
 
 import argparse
 import json
+import os
 
 import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-DEFAULT_MODEL = "models/finetuned"  # later: your Hugging Face model ID
+from scoring import forward_logits, logits_to_scores
+
+DEFAULT_MODEL = "TheRealNaksu/swedish-grammaticality-kb-bert"
 BATCH_SIZE = 64
 MAX_LENGTH = 128
+
+
+def load_model(name_or_path, device):
+    """Load tokenizer and model; use bfloat16 on GPU for speed."""
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    tokenizer = AutoTokenizer.from_pretrained(name_or_path)
+    model = AutoModelForSequenceClassification.from_pretrained(name_or_path)
+    return tokenizer, model.to(device=device, dtype=dtype).eval()
 
 
 @torch.inference_mode()
@@ -27,12 +43,8 @@ def score_texts(texts, tokenizer, model, device):
         idx = order[start:start + BATCH_SIZE]
         enc = tokenizer([texts[i] for i in idx], padding=True, truncation=True,
                         max_length=MAX_LENGTH, return_tensors="pt").to(device)
-        logits = model(**enc).logits.float().squeeze(-1)
-        if getattr(model.config, "score_head", "linear") == "sigmoid":
-            out = torch.sigmoid(logits)   # always between 0 and 1
-        else:
-            out = logits.clamp(0, 1)      # linear head: clip to 0..1
-        for i, s in zip(idx, out.tolist()):
+        batch_scores = logits_to_scores(forward_logits(model, dict(enc)), model)
+        for i, s in zip(idx, batch_scores.tolist()):
             scores[i] = s
     return scores
 
@@ -42,15 +54,11 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--input", required=True, help="JSONL with one {'id', 'text'} per line")
     p.add_argument("--output", required=True, help="JSONL to write one {'id', 'score'} per line")
-    p.add_argument("--model", default=DEFAULT_MODEL)
+    p.add_argument("--model", default=os.environ.get("SCORER_MODEL", DEFAULT_MODEL))
     args = p.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
-
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForSequenceClassification.from_pretrained(args.model)
-    model = model.to(device=device, dtype=dtype).eval()
+    tokenizer, model = load_model(args.model, device)
 
     with open(args.input, encoding="utf-8") as f:
         rows = [json.loads(line) for line in f]
